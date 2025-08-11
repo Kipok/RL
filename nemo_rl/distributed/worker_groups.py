@@ -24,7 +24,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from nemo_rl.distributed.batched_data_dict import SlicedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.utils.venvs import create_local_venv
+from nemo_rl.utils.venvs import create_local_venv_on_each_node
 
 
 @dataclass
@@ -86,6 +86,132 @@ class RayWorkerBuilder:
         self.ray_actor_class = ray_actor_class
         self.args = args
         self.kwargs = kwargs
+
+    @ray.remote
+    class IsolatedWorkerInitializer:
+        def __init__(self, ray_actor_class_fqn: str, *init_args, **init_kwargs):
+            self.ray_actor_class_fqn = ray_actor_class_fqn
+            self.init_args = init_args
+            self.init_kwargs = init_kwargs
+
+        def create_worker(
+            self,
+            placement_group: PlacementGroup,
+            placement_group_bundle_index: int,
+            num_gpus: int,
+            bundle_indices: Optional[tuple] = None,
+            **extra_options: Optional[dict[str, Any]],
+        ):
+            """Create a Ray worker with the specified configuration.
+
+            Order of precedence for worker options configuration (from lowest to highest):
+            1. Options passed by the user to __call__ (extra_options)
+            2. Options required by the worker via configure_worker (may override user options with warning)
+            3. Options set by the RayWorkerBuilder.__call__ (specifically scheduling strategy)
+
+            If the worker needs to override user-provided options, it should log a warning
+            to inform the user about the change and the reason for it.
+
+            Args:
+                placement_group: Ray placement group for resource allocation
+                placement_group_bundle_index: Index of the bundle in the placement group
+                num_gpus: Number of GPUs to allocate to this worker
+                bundle_indices: Tuple of (node_idx, local_bundle_indices) for tensor parallelism (if applicable)
+                extra_options: Additional options to pass to the Ray actor (may be overridden by actor's configure_worker(...) method)
+
+            Returns:
+                A Ray actor reference to the created worker
+            """
+            # Set up worker arguments and resources
+            module_name, class_name = self.ray_actor_class_fqn.rsplit(".", 1)
+            module = importlib.import_module(module_name)
+            worker_class = getattr(module, class_name)
+            worker_kwargs = dict(self.init_kwargs)
+            options: dict[str, Any] = deepcopy(extra_options)
+
+            # Use the worker's configuration interface if available
+            if hasattr(worker_class, "configure_worker"):
+                # Get complete worker configuration from the worker class
+                resources, env_vars, init_kwargs = worker_class.configure_worker(
+                    num_gpus=num_gpus,
+                    bundle_indices=bundle_indices,
+                )
+
+                # Apply resource configuration
+                if resources and "num_gpus" in resources:
+                    num_gpus = resources["num_gpus"]
+
+                # Apply environment variables if provided
+                if env_vars:
+                    if "runtime_env" not in options:
+                        options["runtime_env"] = {"env_vars": {}}
+                    if "env_vars" not in options["runtime_env"]:  # type: ignore
+                        options["runtime_env"]["env_vars"] = {}  # type: ignore
+                    for k, v in env_vars.items():
+                        options["runtime_env"]["env_vars"][k] = v  # type: ignore
+
+                # Apply initialization parameters
+                if init_kwargs:
+                    worker_kwargs.update(init_kwargs)
+
+            # Create options for Ray actor
+            options["scheduling_strategy"] = PlacementGroupSchedulingStrategy(
+                placement_group=placement_group,
+                placement_group_bundle_index=placement_group_bundle_index,
+                placement_group_capture_child_tasks=True,
+            )
+            options["num_gpus"] = num_gpus
+            worker = worker_class.options(**options).remote(
+                *self.init_args, **worker_kwargs
+            )
+            return worker
+
+    def __init__(self, ray_actor_class_fqn: str, *args, **kwargs):
+        self.ray_actor_class_fqn = ray_actor_class_fqn
+        self.args = args
+        self.kwargs = kwargs
+
+    def create_worker_async(
+        self,
+        placement_group: PlacementGroup,
+        placement_group_bundle_index: int,
+        num_gpus: float | int,
+        bundle_indices: Optional[tuple[int, list[int]]] = None,
+        **extra_options: Any,
+    ) -> tuple[ray.ObjectRef, ray.actor.ActorHandle]:
+        """Create a Ray worker asynchronously, returning futures.
+
+        This method returns immediately with futures that can be awaited later.
+
+        Args:
+            placement_group: Ray placement group for resource allocation
+            placement_group_bundle_index: Index of the bundle in the placement group
+            num_gpus: Number of GPUs to allocate to this worker (can be fractional)
+            bundle_indices: Tuple of (node_idx, local_bundle_indices) for tensor parallelism (if applicable)
+            extra_options: Additional options to pass to the Ray actor
+
+        Returns:
+            Tuple of (worker_future, initializer_actor):
+                - worker_future: A Ray ObjectRef that will resolve to the worker actor
+                - initializer_actor: The initializer actor (needed to prevent GC)
+        """
+        # Set up worker arguments and resources
+        options = deepcopy(extra_options)
+        initializer_options = {"runtime_env": options["runtime_env"]}
+        isolated_initializer = self.IsolatedWorkerInitializer.options(  # type: ignore # @ray.remote call
+            **initializer_options
+        ).remote(self.ray_actor_class_fqn, *self.args, **self.kwargs)
+
+        # Return the future and the initializer actor
+        worker_future = isolated_initializer.create_worker.remote(
+            placement_group,
+            placement_group_bundle_index,
+            num_gpus,
+            bundle_indices,
+            **options,
+        )
+
+        return worker_future, isolated_initializer
 
     def __call__(
         self,
@@ -273,6 +399,21 @@ class RayWorkerGroup:
             self.cluster.get_master_address_and_port()
         )
 
+        actor_python_env = get_actor_python_env(
+            remote_worker_builder.ray_actor_class_fqn
+        )
+        if actor_python_env.startswith("uv"):
+            # If the py_executable begins with uv it signals that we need to create a
+            #  local venv first and then replace the py_executable with the local venv's python.
+            #  The directory the venv will be created in is controlled by the env var
+            #  NEMO_RL_VENV_DIR and defaults to $GIT_ROOT/venvs/.
+            py_executable = create_local_venv_on_each_node(
+                py_executable=actor_python_env,
+                venv_name=remote_worker_builder.ray_actor_class_fqn,
+            )
+        else:
+            py_executable = actor_python_env
+
         # Count total workers
         self.world_size = sum(len(indices) for _, indices in bundle_indices_list)
         global_rank = 0
@@ -288,9 +429,7 @@ class RayWorkerGroup:
 
             for local_rank, bundle_idx in enumerate(local_bundle_indices):
                 # Set up basic distributed environment variables
-                env_vars = dict(
-                    os.environ
-                )  # Pass thru all user environment variables (at the lowest precendence)
+                env_vars = dict(os.environ)
                 env_vars.update(
                     {
                         "RANK": str(global_rank),
@@ -301,6 +440,7 @@ class RayWorkerGroup:
                         "NODE_RANK": str(node_idx),
                     }
                 )
+                env_vars.pop("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", None)
 
                 # For tensor parallel groups, only the first worker gets bundle_indices
                 worker_bundle_indices = (
@@ -322,7 +462,10 @@ class RayWorkerGroup:
                 )
 
                 # Pass these options to the remote_worker_builder
-                runtime_env = {"env_vars": env_vars}
+                runtime_env = {"env_vars": env_vars, "py_executable": py_executable}
+                runtime_env["env_vars"]["VIRTUAL_ENV"] = py_executable
+                runtime_env["env_vars"]["UV_PROJECT_ENVIRONMENT"] = py_executable
+
                 extra_options = {"runtime_env": runtime_env, "name": name}
 
                 # Create the worker
